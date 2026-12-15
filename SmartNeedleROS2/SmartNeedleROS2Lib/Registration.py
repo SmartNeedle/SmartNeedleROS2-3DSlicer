@@ -86,7 +86,8 @@ class ZFrameRegistrationLogic:
 
   def getZFramePoseTransformNode(self):
     # The robot's base_link as a child of the Z-frame: its matrix is zframe_pose, which maps Z-frame
-    # coordinates to base_link coordinates, so it is set as the transform from parent.
+    # coordinates to base_link coordinates, so it is set as the transform from parent. Only used to
+    # compute the registration that is published (getRobotToRASMatrix): the robot is shown through TF.
     transformNode = slicer.mrmlScene.GetFirstNodeByName(ZFRAME_POSE_TRANSFORM_NAME)
     if transformNode is None or not transformNode.IsA("vtkMRMLLinearTransformNode"):
       transformNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode", ZFRAME_POSE_TRANSFORM_NAME)

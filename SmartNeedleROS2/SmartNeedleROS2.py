@@ -39,11 +39,20 @@ ROBOT_COLORING_TIMEOUT_S = 15.0
 CONTROL_JOINTS = ["horizontal_joint", "insertion_joint", "vertical_joint"]  # robot node order: x, y, z
 MOVE_ACTION = "/stage/move_and_observe"
 COMMAND_SERVICE = "/stage/command"
+# ros2_control: one controller at a time commands the robot's joints. smart_template_node (the Control
+# Panel's moves, HOME and RETRACT) goes through position_controller; trajcontrol is a controller of its
+# own. Before each move, the module switches in the controller that the move needs.
+CONTROLLER_MANAGER = "/controller_manager"
+MANUAL_CONTROLLER = "position_controller"
+TRAJCONTROL_CONTROLLER = "trajcontrol"
+CONTROLLER_SWITCH_TIMEOUT_S = 5
 JOINT_STATES_TOPIC = "/joint_states"
 MOVE_EPSILON_MM = 0.3
 
 # Registration is published to world_pose_listener (smart_template_cpp), which broadcasts it as
-# the static transform world -> base_link. world is the scanner's RAS frame in meters.
+# the static transform world -> base_link. world is the scanner's RAS frame in meters. Slicer does
+# not place the robot itself: the robot's root follows TF world -> base_link, so the robot (and
+# everything drawn under its links) moves when the registration reaches TF.
 WORLD_POSE_TOPIC = "/world_pose"
 WORLD_FRAME = "world"
 ROBOT_BASE_FRAME = "base_link"
@@ -96,10 +105,13 @@ TRAJECTORY_STATE_NAMES = {"no_plan": "No plan", "planned": "Planned", "lining_up
                           "lined_up": "Lined up with the target", "advancing": "Advancing to the skin entry",
                           "ready": "At the skin entry", "stepping": "Stepping", "stepped": "Step done",
                           "final_step": "Target depth reached (Step to record the final tip)", "finished": "Finished"}
-PLAN_STATES = ["no_plan", "planned"]
+PLAN_STATES = ["no_plan", "planned", "lined_up"]  # lined up: trajcontrol plans again, and line up again
+TARGET_UPDATE_STATES = ["ready", "stepped", "final_step"]  # between steps: the next steps aim for the new target
+INSERTING_STATES = TARGET_UPDATE_STATES + ["stepping", "finished"]
 LINE_UP_STATES = ["planned", "lined_up"]
 ADVANCE_STATES = ["lined_up"]
 STEP_STATES = ["ready", "stepped", "final_step"]
+PLAN_POINT_TOLERANCE_MM = 0.05  # a plan point further than this from what was sent has moved
 
 NEEDLE_MODEL_NAME = "ROS2NeedleModel"
 # Needle shape from FBGS-ROS2-pipeline (curvature_processor_node). Its frame is a link of the robot
@@ -361,7 +373,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     self.setManualRegistrationTransform(self.registrationLogic.getZFrameTransformNode())
 
     # Z-frame pose on the robot: zframe_pose in robot_description, from the zframe_config the robot was launched with.
-    # Set as the zframe_pose transform under ZFrameTransform, with the robot's base_link under it.
+    # Set as the zframe_pose transform under ZFrameTransform, to compute the registration that is published.
     self.zframePoseLabel = qt.QLabel()
     self.zframePoseLabel.wordWrap = True
     self.zframePoseLabel.toolTip = ("Where the Z-frame is mounted on the robot: zframe_pose in robot_description, "
@@ -485,7 +497,16 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     self.sendPlanButton.connect('clicked()', self.onSendPlan)
     planningLayout.addWidget(self.sendPlanButton, 2, 0)
     self.planSentLabel = qt.QLabel("Not sent")
-    planningLayout.addWidget(self.planSentLabel, 2, 1)
+    planningLayout.addWidget(self.planSentLabel, 2, 1, 2, 1)
+
+    self.updateTargetButton = qt.QPushButton("Update Target")
+    self.updateTargetButton.toolTip = ("During the insertion, between steps: send the moved Target point. The skin entry "
+                                       "and the needle path stay; the next steps aim for the new target. It must be deeper "
+                                       "than the insertion so far, since the steps cannot pull the needle back.")
+    self.updateTargetButton.setStyleSheet(BLUE_BUTTON_STYLE)
+    self.updateTargetButton.enabled = False
+    self.updateTargetButton.connect('clicked()', self.onUpdateTarget)
+    planningLayout.addWidget(self.updateTargetButton, 3, 0)
     planningLayout.setColumnStretch(1, 1)
 
     # Insertion: the trajcontrol commands, in order
@@ -929,8 +950,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
       self.setStatus(self.zframePoseLabel, f"Add the robot to read zframe_pose from {ROBOT_DESCRIPTION_PARAMETER}", "idle")
       return
 
-    zframePoseNode = self.registrationLogic.setZFramePose(self.zframePose)
-    self.logic.attachRobotToTransform(zframePoseNode)
+    self.registrationLogic.setZFramePose(self.zframePose)
     position = ", ".join(f"{1000*self.zframePose[i][3]:.1f}" for i in range(3))
     self.setStatus(self.zframePoseLabel, f"From {ROBOT_DESCRIPTION_PARAMETER}, position ({position}) mm", "ok")
 
@@ -965,8 +985,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
       self.publishTimer.stop()
       self.setStatus(self.publishStatusLabel,
                      f"No TF {WORLD_FRAME} -> {ROBOT_BASE_FRAME} update within {PUBLISH_CONFIRM_TIMEOUT_S:.0f} s. "
-                     "Is world_pose_listener (robot.launch.py) running? It applies only the first registration "
-                     "it receives, so restart the robot to publish a different one.", "error")
+                     "Is world_pose_listener (robot.launch.py) running?", "error")
       return
     if time.monotonic() > self.publishRetryTime:
       self.publishRetryTime = time.monotonic() + PUBLISH_RETRY_INTERVAL_S
@@ -1016,8 +1035,6 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
   def onRobotColoringTick(self):
     # Recolor until the number of link models has stopped changing for 1 s
     count = self.logic.colorRobotModels()
-    if self.zframePose is not None:
-      self.logic.attachRobotToTransform(self.registrationLogic.getZFramePoseTransformNode())
     if count > 0 and count == self.robotModelCount:
       self.robotModelCountStableTicks += 1
     else:
@@ -1215,6 +1232,17 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
       return
     self.sentPlan = (skinEntry, target)
 
+  def onUpdateTarget(self):
+    target = self.logic.getPlanPoint(TARGET_NODE_NAME)
+    if target is None:
+      return
+    try:
+      self.logic.sendPlanPoints({TARGET_NODE_NAME: target})
+    except Exception as error:
+      slicer.util.errorDisplay(str(error), windowTitle="Trajectory Planning and Control")
+      return
+    self.sentPlan = (self.sentPlan[0] if self.sentPlan else None, target)
+
   def onAutoStepToggled(self, checked):
     self.autoStepButton.text = "Stop Stepping" if checked else "Step Continuously"
     if checked:
@@ -1231,7 +1259,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     self.setStatus(self.autoStepStatusLabel, reason, state)
 
   def onTrajectoryTick(self):
-    self.updatePlanPoints()
+    targetMoved = self.updatePlanPoints()
 
     connection, connectionText = self.logic.getTrajectoryConnection()
     self.setStatus(self.trajectoryConnectionLabel, connectionText,
@@ -1245,6 +1273,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     planPlaced = self.logic.getPlanPoint(SKIN_ENTRY_NODE_NAME) is not None and self.logic.getPlanPoint(TARGET_NODE_NAME) is not None
     autoStepping = self.autoStepButton.checked
     self.sendPlanButton.enabled = connected and planPlaced and state in PLAN_STATES
+    self.updateTargetButton.enabled = connected and not busy and targetMoved and state in TARGET_UPDATE_STATES
     self.lineUpButton.enabled = connected and not busy and state in LINE_UP_STATES
     self.advanceButton.enabled = connected and not busy and state in ADVANCE_STATES
     self.stepButton.enabled = connected and not busy and not autoStepping and state in STEP_STATES
@@ -1295,14 +1324,30 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
       if label.text != text:
         label.text = text
 
+    # Returns whether the Target point is away from the target trajcontrol aims for, during the insertion
+    def moved(point, sent):
+      return point is None or sent is None or max(abs(a - b) for a, b in zip(point, sent)) > PLAN_POINT_TOLERANCE_MM
+
     status = self.logic.trajectoryStatus
-    if self.sentPlan is None or status is None or status.state == "no_plan":
+    if status is not None and status.state in INSERTING_STATES:
+      # The skin entry is fixed by now. Compare with trajcontrol's target, so that a refused update shows.
+      if moved(points[TARGET_NODE_NAME], self.logic.getTrajectoryTargetRAS(status)):
+        if status.state in TARGET_UPDATE_STATES:
+          self.setStatus(self.planSentLabel, "Target moved: Update Target to aim for it", "busy")
+        elif status.state == "stepping":
+          self.setStatus(self.planSentLabel, "Target moved: Update Target after this step", "busy")
+        else:
+          self.setStatus(self.planSentLabel, "Target moved after the insertion finished", "idle")
+        return True
+      self.setStatus(self.planSentLabel, "Sent", "ok")
+    elif self.sentPlan is None or status is None or status.state == "no_plan":
       self.setStatus(self.planSentLabel, "Not sent", "idle")
-    elif any(point is None or max(abs(a - b) for a, b in zip(point, sent)) > 0.01
+    elif any(moved(point, sent)
              for point, sent in zip([points[SKIN_ENTRY_NODE_NAME], points[TARGET_NODE_NAME]], self.sentPlan)):
       self.setStatus(self.planSentLabel, "Points changed since sent", "busy")
     else:
       self.setStatus(self.planSentLabel, "Sent", "ok")
+    return False
 
   def updateTrajectoryStatus(self, status):
     labels = [self.trajectoryStateLabel, self.trajectoryMessageLabel, self.trajectoryRobotLabel, self.trajectoryStepLabel,
@@ -1319,7 +1364,11 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     stateColor = "ok" if status.state == "finished" else ("busy" if status.robot_busy else "idle")
     self.setStatus(self.trajectoryStateLabel, TRAJECTORY_STATE_NAMES.get(status.state, status.state), stateColor)
     self.setStatus(self.trajectoryMessageLabel, status.message, "error" if status.message_is_error else "idle")
-    self.setStatus(self.trajectoryRobotLabel, "Moving" if status.robot_busy else "Not moving", "busy" if status.robot_busy else "idle")
+    # Whether trajcontrol holds the joints (ros2_control): Line Up, Advance and Step switch it in, Control Panel moves switch it out
+    robotText = "Moving" if status.robot_busy else "Not moving"
+    robotText += (", trajcontrol commands the joints" if status.controller_active
+                  else f", {MANUAL_CONTROLLER} commands the joints (trajcontrol takes over at the next move)")
+    self.setStatus(self.trajectoryRobotLabel, robotText, "busy" if status.robot_busy else "idle")
     if status.total_steps > 0:
       self.setStatus(self.trajectoryStepLabel, f"{status.step} of {status.total_steps}, depth {1000.0*status.depth:.1f} mm "
                      f"(steps of {1000.0*status.insertion_step:.1f} mm)", "idle")
@@ -1378,6 +1427,8 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     self.moveActionClient = None
     self.commandClient = None
     self.parameterClient = None
+    self.listControllersClient = None
+    self.switchControllerClient = None
     self.robotDescriptionFuture = None
     self.robotDescription = None  # URDF string, also holds the launched zframe_pose
     self.jointLimits = {}
@@ -1451,7 +1502,10 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     self.robotProbe = None
 
   def addRobot(self):
-    robot = self.getDefaultROS2Node().CreateAndAddRobotNode(ROBOT_NAME, ROBOT_STATE_PUBLISHER, ROBOT_DESCRIPTION_PARAMETER, "", "")
+    # Fixed frame world: the root link's lookup is TF world -> base_link (the registration), so the
+    # robot is shown where TF places it
+    robot = self.getDefaultROS2Node().CreateAndAddRobotNode(ROBOT_NAME, ROBOT_STATE_PUBLISHER, ROBOT_DESCRIPTION_PARAMETER,
+                                                            WORLD_FRAME, "")
     if robot is None:
       raise RuntimeError("SlicerROS2 could not create the robot node. See the Python console for details.")
     return robot
@@ -1474,19 +1528,6 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
 
   # ----------------------------------------- Registration -----------------------------------------
 
-  def attachRobotToTransform(self, transformNode):
-    # Puts the robot's root link (base_link) under transformNode. Its own TF lookup is
-    # base_link -> base_link, so the robot is then shown where the registration places it.
-    robot = self.robotNode()
-    if robot is None or transformNode is None:
-      return False
-    rootLookup = robot.GetNthNodeReference("lookup", 0)
-    if rootLookup is None:
-      return False
-    if rootLookup.GetTransformNodeID() != transformNode.GetID():
-      rootLookup.SetAndObserveTransformNodeID(transformNode.GetID())
-    return True
-
   def getWorldPoseLookup(self):
     # world -> base_link as the robot side broadcasts it, to confirm what was published
     rosNode = self.getDefaultROS2Node()
@@ -1497,9 +1538,7 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
 
   def publishRegistration(self, robotToRASMatrix):
     # Publishes base_link -> RAS [mm] as a TransformStamped (SlicerROS2 converts mm to m).
-    # Note: world_pose_listener applies only the first message it receives. Its tf2_ros
-    # StaticTransformBroadcaster ignores later transforms for a child frame it has already sent,
-    # so a new registration needs a robot restart for now.
+    # world_pose_listener broadcasts it as TF world -> base_link, replacing any earlier registration.
     rosNode = self.getDefaultROS2Node()
     publisher = rosNode.GetPublisherNodeByTopic(WORLD_POSE_TOPIC)
     if publisher is None:
@@ -1566,6 +1605,14 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
         "is sourced (its install/setup.bash).")
     self.MoveAndObserve = MoveAndObserve
     self.Command = Command
+    try:
+      from controller_manager_msgs.srv import ListControllers, SwitchController
+    except ImportError as error:
+      raise RuntimeError(
+        f'Slicer cannot import the ROS package "controller_manager_msgs" ({error}).\n\n'
+        "Install ros2_control (ros-jazzy-ros2-control) and start Slicer from a terminal where ROS 2 is sourced.")
+    self.ListControllers = ListControllers
+    self.SwitchController = SwitchController
     self.GetParameters = GetParameters
     self.ParameterType = ParameterType
     self.GoalStatus = GoalStatus
@@ -1581,6 +1628,8 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     self.moveActionClient = ActionClient(self.controlNode, MoveAndObserve, MOVE_ACTION)
     self.commandClient = self.controlNode.create_client(Command, COMMAND_SERVICE)
     self.parameterClient = self.controlNode.create_client(GetParameters, ROBOT_STATE_PUBLISHER + "/get_parameters")
+    self.listControllersClient = self.controlNode.create_client(ListControllers, CONTROLLER_MANAGER + "/list_controllers")
+    self.switchControllerClient = self.controlNode.create_client(SwitchController, CONTROLLER_MANAGER + "/switch_controller")
     self.startTrajectory()
 
   def stopControl(self):
@@ -1595,6 +1644,8 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     self.moveActionClient = None
     self.commandClient = None
     self.parameterClient = None
+    self.listControllersClient = None
+    self.switchControllerClient = None
     self.robotDescriptionFuture = None
     self.robotDescription = None
     self.jointLimits = {}
@@ -1717,10 +1768,18 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     goal.y = float(correctedValues.get("insertion_joint", 0.0))
     goal.z = float(correctedValues.get("vertical_joint", 0.0))
     goal.eps = MOVE_EPSILON_MM
-    self.addControlMessage("info", f"Sending goal: x={goal.x:.2f} mm, y={goal.y:.2f} mm, z={goal.z:.2f} mm")
     self.moveInProgress = True
-    future = self.moveActionClient.send_goal_async(goal)
-    future.add_done_callback(self.onGoalResponse)
+
+    def send():
+      self.addControlMessage("info", f"Sending goal: x={goal.x:.2f} mm, y={goal.y:.2f} mm, z={goal.z:.2f} mm")
+      self.moveActionClient.send_goal_async(goal).add_done_callback(self.onGoalResponse)
+
+    def fail(message):
+      self.moveInProgress = False
+      self.addControlMessage("error", f"Move not sent: {message}")
+
+    # smart_template_node moves the robot through the manual controller
+    self.ensureController(MANUAL_CONTROLLER, send, fail)
 
   def onGoalResponse(self, future):
     try:
@@ -1751,8 +1810,62 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
   def sendCommand(self, command):
     request = self.Command.Request()
     request.command = command
-    future = self.commandClient.call_async(request)
-    future.add_done_callback(self.onCommandResponse)
+
+    def send():
+      self.commandClient.call_async(request).add_done_callback(self.onCommandResponse)
+
+    if command in ("HOME", "RETRACT"):  # moves, through the manual controller
+      self.ensureController(MANUAL_CONTROLLER, send,
+                            lambda message: self.addControlMessage("error", f"{command} not sent: {message}"))
+    else:
+      send()
+
+  # Makes controller the one that commands the robot's joints, then calls then(), or fail(message).
+  # Deactivates the active controllers that hold the joints it needs (asynchronous: the responses come
+  # through spinControl).
+  def ensureController(self, controller, then, fail):
+    if self.listControllersClient is None or not self.listControllersClient.service_is_ready():
+      fail(f"the robot's controller manager ({CONTROLLER_MANAGER}) is not available")
+      return
+
+    def onList(future):
+      try:
+        controllers = {state.name: state for state in future.result().controller}
+      except Exception as error:
+        fail(f"listing the controllers failed: {error!r}")
+        return
+      if controller not in controllers:
+        fail(f"the {controller} controller is not loaded" +
+             (" (start Trajectory Control)" if controller == TRAJCONTROL_CONTROLLER else ""))
+        return
+      if controllers[controller].state == "active":
+        then()
+        return
+      needed = set(controllers[controller].required_command_interfaces)
+      holders = [state.name for state in controllers.values()
+                 if state.name != controller and state.state == "active" and needed & set(state.claimed_interfaces)]
+      request = self.SwitchController.Request()
+      request.activate_controllers = [controller]
+      request.deactivate_controllers = holders
+      request.strictness = self.SwitchController.Request.STRICT
+      request.activate_asap = True
+      request.timeout.sec = CONTROLLER_SWITCH_TIMEOUT_S
+
+      def onSwitch(future):
+        try:
+          ok = future.result().ok
+        except Exception as error:
+          fail(f"switching controllers failed: {error!r}")
+          return
+        if not ok:
+          fail(f"the controller manager could not switch from {', '.join(holders) or 'none'} to {controller}")
+          return
+        self.addControlMessage("info", f"Robot joints: {controller}" + (f" (in place of {', '.join(holders)})" if holders else ""))
+        then()
+
+      self.switchControllerClient.call_async(request).add_done_callback(onSwitch)
+
+    self.listControllersClient.call_async(self.ListControllers.Request()).add_done_callback(onList)
 
   def onCommandResponse(self, future):
     try:
@@ -1778,8 +1891,12 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
       return
     self.PointStamped = PointStamped
     self.Trigger = Trigger
-    self.planPublishers = {SKIN_ENTRY_NODE_NAME: self.controlNode.create_publisher(PointStamped, PLANNING_SKIN_ENTRY_TOPIC, 10),
-                           TARGET_NODE_NAME: self.controlNode.create_publisher(PointStamped, PLANNING_TARGET_TOPIC, 10)}
+    # Each topic keeps its last point (transient local), so that a node that starts or restarts later still
+    # gets it: the simulated needle takes the tissue surface from the skin entry. trajcontrol's subscriptions
+    # are volatile, so a restarted trajcontrol does not plan by itself with the old points.
+    planQoS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    self.planPublishers = {SKIN_ENTRY_NODE_NAME: self.controlNode.create_publisher(PointStamped, PLANNING_SKIN_ENTRY_TOPIC, planQoS),
+                           TARGET_NODE_NAME: self.controlNode.create_publisher(PointStamped, PLANNING_TARGET_TOPIC, planQoS)}
     self.trajectoryClients = {command: self.controlNode.create_client(Trigger, f"{TRAJCONTROL_NODE}/{command}")
                               for command in TRAJCONTROL_COMMANDS}
     # trajcontrol keeps its latest status for subscribers that start later
@@ -1836,11 +1953,14 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     return None
 
   def sendPlan(self, skinEntryRAS, targetRAS):
-    # Publishes both points in the world frame (RAS) in meters. trajcontrol transforms them to the
-    # robot frame with the registration (TF world -> base_link).
+    self.sendPlanPoints({SKIN_ENTRY_NODE_NAME: skinEntryRAS, TARGET_NODE_NAME: targetRAS})
+
+  def sendPlanPoints(self, points):
+    # Publishes the points ({node name: RAS [mm]}) in the world frame (RAS) in meters. trajcontrol
+    # transforms them to the robot frame with the registration (TF world -> base_link).
     if not self.planPublishers:
       raise RuntimeError(self.trajectoryError or "Add the robot to connect")
-    for name, position in [(SKIN_ENTRY_NODE_NAME, skinEntryRAS), (TARGET_NODE_NAME, targetRAS)]:
+    for name, position in points.items():
       publisher = self.planPublishers[name]
       if publisher.get_subscription_count() == 0:
         raise RuntimeError(f"Nothing receives {publisher.topic_name}. Is trajcontrol running?")
@@ -1849,6 +1969,16 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
       message.header.stamp = self.controlNode.get_clock().now().to_msg()
       message.point.x, message.point.y, message.point.z = [value / 1000.0 for value in position]  # mm to m
       publisher.publish(message)
+
+  def getTrajectoryTargetRAS(self, status):
+    # trajcontrol's target (status, base_link [m]) in RAS [mm] with the registration TF world -> base_link
+    lookup = self.getDefaultROS2Node().GetTf2LookupNodeByParentChild(WORLD_FRAME, ROBOT_BASE_FRAME)
+    if lookup is None:
+      return None
+    matrix = vtk.vtkMatrix4x4()
+    lookup.GetMatrixTransformToParent(matrix)
+    target = status.target
+    return list(matrix.MultiplyPoint([target.x * 1000.0, target.y * 1000.0, target.z * 1000.0, 1.0])[:3])
 
   def callTrajectory(self, command):
     # Calls a trajcontrol command (TRAJCONTROL_COMMANDS). Refusals also appear in its status message.
@@ -1860,8 +1990,19 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
       logging.warning(f"Trajectory: {TRAJCONTROL_COMMANDS[command]} ignored, waiting for {TRAJCONTROL_COMMANDS[self.trajectoryCallPending]}")
       return
     self.trajectoryCallPending = command
-    future = client.call_async(self.Trigger.Request())
-    future.add_done_callback(lambda future: self.onTrajectoryResponse(command, future))
+
+    def send():
+      future = client.call_async(self.Trigger.Request())
+      future.add_done_callback(lambda future: self.onTrajectoryResponse(command, future))
+
+    def fail(message):
+      self.trajectoryCallPending = None
+      self.onTrajectoryFailure(f"{TRAJCONTROL_COMMANDS[command]}: {message}")
+
+    if command == "reset":
+      send()
+    else:  # moves: trajcontrol must command the joints
+      self.ensureController(TRAJCONTROL_CONTROLLER, send, fail)
 
   def onTrajectoryResponse(self, command, future):
     self.trajectoryCallPending = None
